@@ -1,13 +1,25 @@
 from __future__ import annotations
 
+import os
 import re
+import sys
 import urllib.request
+from pathlib import Path
 from typing import Optional
 
 import click
 import yt_dlp
 from rich.console import Console
 from rich.panel import Panel
+from rich.progress import (
+    BarColumn,
+    DownloadColumn,
+    Progress,
+    SpinnerColumn,
+    TextColumn,
+    TimeRemainingColumn,
+    TransferSpeedColumn,
+)
 from rich.table import Table
 from rich.text import Text
 from rich import box
@@ -17,6 +29,11 @@ stderr_console = Console(stderr=True)
 
 MAX_TIMECODES = 20
 
+DEFAULT_AUDIO_FORMAT = "mp3"
+DEFAULT_AUDIO_QUALITY = "192"
+DEFAULT_VIDEO_FORMAT = "mp4"
+DEFAULT_VIDEO_QUALITY = "720"
+
 
 def format_duration(seconds: Optional[float]) -> str:
     if seconds is None:
@@ -25,6 +42,16 @@ def format_duration(seconds: Optional[float]) -> str:
     hours, remainder = divmod(total, 3600)
     minutes, secs = divmod(remainder, 60)
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def _get_chapter_segments(
+    info: dict, max_codes: int = MAX_TIMECODES
+) -> Optional[list[dict]]:
+    """Return raw chapter dicts (with start_time/end_time/title) capped to max_codes."""
+    chapters = info.get("chapters")
+    if not chapters:
+        return None
+    return chapters[:max_codes]
 
 
 def extract_time_codes(info: dict, base_url: str) -> Optional[list[tuple[str, str, str]]]:
@@ -202,6 +229,269 @@ def info(url: str, max_codes: int, show_url: bool) -> None:
     )
 
 
+def _sanitize_filename(name: str, max_len: int = 80) -> str:
+    """Make a string safe to use as a file name on Windows/macOS/Linux."""
+    name = name.strip() or "untitled"
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)
+    name = re.sub(r"\s+", " ", name)
+    name = name.rstrip(" .")
+    if not name:
+        name = "untitled"
+    if len(name) > max_len:
+        name = name[:max_len].rstrip(" .")
+    return name
+
+
+def _format_timecodes(
+    rows: list[tuple[str, str, str]], fmt: str
+) -> str:
+    if fmt == "plain":
+        return "\n".join(f"{ts}  {name}  {tc_url}" for ts, name, tc_url in rows)
+    if fmt == "csv":
+        lines = ["time,name,url"] + [
+            f"{ts},{name},{tc_url}" for ts, name, tc_url in rows
+        ]
+        return "\n".join(lines)
+    lines = ["| # | Time | Section | URL |", "|---|------|---------|-----|"]
+    for i, (ts, name, tc_url) in enumerate(rows, start=1):
+        lines.append(f"| {i} | {ts} | {name} | {tc_url} |")
+    return "\n".join(lines)
+
+
+def _ensure_download_dir(path: Optional[str]) -> Path:
+    if not path:
+        path = os.getcwd()
+    target = Path(path).expanduser().resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def _build_ydl_options(
+    *,
+    outtmpl: str,
+    download_type: str,
+    fmt: str,
+    quality: str,
+    quiet: bool = True,
+    download_ranges: Optional[object] = None,
+) -> dict:
+    opts: dict = {
+        "outtmpl": outtmpl,
+        "noprogress": True,
+        "quiet": quiet,
+        "no_warnings": quiet,
+        "noplaylist": True,
+    }
+    if download_type == "audio":
+        opts.update(
+            {
+                "format": "bestaudio/best",
+                "postprocessors": [
+                    {
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": fmt,
+                        "preferredquality": quality,
+                    }
+                ],
+            }
+        )
+    else:
+        # video: merge best video + best audio into a single container
+        height = quality
+        opts.update(
+            {
+                "format": (
+                    f"bv*[height<={height}]+ba/b[height<={height}]"
+                    f" / bv*[height<={height}]+bestaudio"
+                    f" / best"
+                ),
+                "merge_output_format": fmt,
+            }
+        )
+    if download_ranges is not None:
+        opts["download_ranges"] = download_ranges
+    return opts
+
+
+def _progress_hook_for(progress: Progress, task_id):
+    def hook(d: dict) -> None:
+        # The task may have been removed (e.g. between chapters or after the
+        # yt-dlp context manager returned while the ffmpeg post-processor is
+        # still emitting its final progress event). Guard against that.
+        # NOTE: progress.tasks is a *list* of currently active tasks, not
+        # indexed by task_id — the list index is a positional slot, not the
+        # numeric id. After a remove_task the next add_task reuses higher ids
+        # starting from list position 0, so progress.tasks[task_id] would
+        # raise IndexError. The correct lookup is the underlying _tasks dict.
+        task = progress._tasks.get(task_id)
+        if task is None:
+            return
+        status = d.get("status")
+        if status == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate")
+            done = d.get("downloaded_bytes") or 0
+            if total:
+                progress.update(task_id, total=total, completed=done)
+        elif status == "finished":
+            progress.update(task_id, completed=task.total or 1)
+    return hook
+
+
+def _download_segments(
+    *,
+    url: str,
+    title: str,
+    chapters: Optional[list[dict]],
+    download_dir: Path,
+    download_type: str,
+    fmt: str,
+    quality: str,
+) -> list[Path]:
+    """Download the video, optionally split by chapter ranges. Returns saved files."""
+    safe_title = _sanitize_filename(title)
+    ext = fmt
+
+    # Always disable yt-dlp's own console output — Rich drives the UI
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[bold cyan]{task.description}"),
+        BarColumn(bar_width=None),
+        DownloadColumn(),
+        TransferSpeedColumn(),
+        TimeRemainingColumn(),
+        console=console,
+        transient=False,
+    ) as progress:
+        saved: list[Path] = []
+        failures = 0
+
+        def _on_failure(message: str) -> None:
+            nonlocal failures
+            failures += 1
+            stderr_console.print(f"[bold red]{message}[/bold red]")
+
+        if not chapters:
+            # Single file = full clip
+            outtmpl = str(download_dir / f"{safe_title}.{ext}")
+            task = progress.add_task("Downloading full clip", total=None)
+            opts = _build_ydl_options(
+                outtmpl=outtmpl,
+                download_type=download_type,
+                fmt=fmt,
+                quality=quality,
+                quiet=True,
+            )
+            opts["progress_hooks"] = [_progress_hook_for(progress, task)]
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    ydl.download([url])
+            except Exception as exc:
+                _on_failure(f"Download failed: {exc}")
+                if saved:
+                    console.print(
+                        f"\n[bold green]Saved {len(saved)} file(s) to[/bold green] "
+                        f"[bold]{download_dir}[/bold]"
+                    )
+                    for f in saved:
+                        console.print(f"  • {f.name}")
+                else:
+                    stderr_console.print("[yellow]No files were saved.[/yellow]")
+                raise click.exceptions.Exit(code=1)
+
+            final = _resolve_saved_file(outtmpl, download_type)
+            if final:
+                saved.append(final)
+            return saved
+
+        # Split by chapters
+        for idx, ch in enumerate(chapters, start=1):
+            start = int(ch.get("start_time") or 0)
+            end = ch.get("end_time")
+            end_int = int(end) if end is not None else None
+            raw_name = (ch.get("title") or "").strip()
+            if raw_name:
+                seg_name = _sanitize_filename(raw_name)
+            else:
+                seg_name = f"Chapter_{idx:02d}"
+            filename_stem = f"{safe_title}-{seg_name}"
+            outtmpl = str(download_dir / f"{filename_stem}.%(ext)s")
+
+            desc = f"[{idx}/{len(chapters)}] {seg_name}"
+            task = progress.add_task(desc, total=None)
+
+            # Build a yt-dlp download_ranges callback for this single chapter.
+            # YouTube's &t=start,end URL form is only honored by the embedded
+            # player — yt-dlp needs an explicit download_ranges callback to
+            # request the right byte range from the server.
+            section = {"start_time": start}
+            if end_int is not None and end_int > start:
+                section["end_time"] = end_int
+
+            def make_ranges(section: dict):
+                def download_ranges(_info_dict, _ydl):
+                    return [section]
+                return download_ranges
+
+            opts = _build_ydl_options(
+                outtmpl=outtmpl,
+                download_type=download_type,
+                fmt=fmt,
+                quality=quality,
+                quiet=True,
+                download_ranges=make_ranges(section),
+            )
+
+            opts["progress_hooks"] = [_progress_hook_for(progress, task)]
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    ydl.download([url])
+            except Exception as exc:
+                _on_failure(f"Segment {idx} failed: {exc}")
+                progress.remove_task(task)
+                continue
+
+            final = _resolve_saved_file(
+                str(download_dir / filename_stem), download_type
+            )
+            if final:
+                saved.append(final)
+            progress.remove_task(task)
+        if failures:
+            raise click.exceptions.Exit(code=1)
+        return saved
+
+
+def _resolve_saved_file(stem_or_path: str, download_type: str) -> Optional[Path]:
+    """Find the actual file yt-dlp/ffmpeg produced.
+
+    Accepts either a full path with extension or a stem; checks a small
+    set of likely extensions based on download_type.
+    """
+    p = Path(stem_or_path)
+    if p.is_file():
+        return p
+    # Likely extensions per type
+    if download_type == "audio":
+        exts = [p.suffix.lstrip("."), "mp3", "m4a", "opus", "wav", "aac", "flac"]
+    else:
+        exts = [p.suffix.lstrip("."), "mp4", "mkv", "webm", "mov"]
+    seen: set[str] = set()
+    for ext in exts:
+        if not ext:
+            continue
+        if ext in seen:
+            continue
+        seen.add(ext)
+        cand = p.with_suffix("." + ext)
+        if cand.is_file():
+            return cand
+    # final fallback: glob the directory
+    parent = p.parent
+    prefix = p.name
+    matches = sorted(parent.glob(prefix + ".*"))
+    return matches[0] if matches else None
+
+
 @cli.command()
 @click.argument("url")
 @click.option(
@@ -218,7 +508,69 @@ def info(url: str, max_codes: int, show_url: bool) -> None:
     show_default=True,
     help="Output format.",
 )
-def timecodes(url: str, output: Optional[str], fmt: str) -> None:
+@click.option(
+    "--download/--no-download",
+    "do_download",
+    default=False,
+    help="Download the video split by time codes (default: no download).",
+)
+@click.option(
+    "--download-dir",
+    "download_dir",
+    type=click.Path(file_okay=False),
+    default=None,
+    help="Directory to save downloads into (created if missing).",
+)
+@click.option(
+    "--download-type",
+    "download_type",
+    type=click.Choice(["audio", "video"], case_sensitive=False),
+    default="video",
+    show_default=True,
+    help="Download only the audio track or the full video.",
+)
+@click.option(
+    "--audio-format",
+    "audio_format",
+    type=click.Choice(["mp3", "m4a", "opus", "wav", "flac"], case_sensitive=False),
+    default=DEFAULT_AUDIO_FORMAT,
+    show_default=True,
+    help="Audio container/codec (used with --download-type audio).",
+)
+@click.option(
+    "--audio-quality",
+    "audio_quality",
+    default=DEFAULT_AUDIO_QUALITY,
+    show_default=True,
+    help="Audio bitrate in kbps (used with --download-type audio).",
+)
+@click.option(
+    "--video-format",
+    "video_format",
+    type=click.Choice(["mp4", "mkv", "webm"], case_sensitive=False),
+    default=DEFAULT_VIDEO_FORMAT,
+    show_default=True,
+    help="Video container (used with --download-type video).",
+)
+@click.option(
+    "--video-quality",
+    "video_quality",
+    default=DEFAULT_VIDEO_QUALITY,
+    show_default=True,
+    help="Max video height in pixels (e.g. 360, 480, 720, 1080).",
+)
+def timecodes(
+    url: str,
+    output: Optional[str],
+    fmt: str,
+    do_download: bool,
+    download_dir: Optional[str],
+    download_type: str,
+    audio_format: str,
+    audio_quality: str,
+    video_format: str,
+    video_quality: str,
+) -> None:
     """Extract only the time codes for a YouTube video."""
     try:
         info_dict = fetch_info(url)
@@ -226,30 +578,60 @@ def timecodes(url: str, output: Optional[str], fmt: str) -> None:
         stderr_console.print(f"[bold red]Error:[/bold red] {exc}")
         raise click.exceptions.Exit(code=1)
 
-    rows = extract_time_codes(info_dict, info_dict.get("webpage_url", url)) or []
+    webpage_url = info_dict.get("webpage_url", url)
+    rows = extract_time_codes(info_dict, webpage_url) or []
+    chapters = _get_chapter_segments(info_dict)
 
     if not rows:
         click.echo("No time codes available.", err=True)
+    else:
+        text = _format_timecodes(rows, fmt) + "\n"
+        if output:
+            with open(output, "w", encoding="utf-8") as f:
+                f.write(text)
+            console.print(
+                f"[green]Saved[/green] {len(rows)} time codes to [bold]{output}[/bold]"
+            )
+        else:
+            click.echo(text, nl=False)
+
+    if not do_download:
         return
 
-    if fmt == "plain":
-        lines = [f"{ts}  {name}  {tc_url}" for ts, name, tc_url in rows]
-    elif fmt == "csv":
-        lines = ["time,name,url"] + [
-            f"{ts},{name},{tc_url}" for ts, name, tc_url in rows
-        ]
+    target_dir = _ensure_download_dir(download_dir)
+    title = info_dict.get("title") or "untitled"
+    if download_type == "audio":
+        out_fmt = audio_format.lower()
+        quality = audio_quality
     else:
-        lines = ["| # | Time | Section | URL |", "|---|------|---------|-----|"]
-        for i, (ts, name, tc_url) in enumerate(rows, start=1):
-            lines.append(f"| {i} | {ts} | {name} | {tc_url} |")
+        out_fmt = video_format.lower()
+        quality = video_quality
 
-    text = "\n".join(lines) + "\n"
-    if output:
-        with open(output, "w", encoding="utf-8") as f:
-            f.write(text)
-        console.print(f"[green]Saved[/green] {len(rows)} time codes to [bold]{output}[/bold]")
+    try:
+        saved = _download_segments(
+            url=webpage_url,
+            title=title,
+            chapters=chapters,
+            download_dir=target_dir,
+            download_type=download_type,
+            fmt=out_fmt,
+            quality=quality,
+        )
+    except click.exceptions.Exit:
+        raise
+    except Exception as exc:
+        stderr_console.print(f"[bold red]Download failed:[/bold red] {exc}")
+        raise click.exceptions.Exit(code=1)
+
+    if saved:
+        console.print(
+            f"\n[bold green]Saved {len(saved)} file(s) to[/bold green] "
+            f"[bold]{target_dir}[/bold]"
+        )
+        for f in saved:
+            console.print(f"  • {f.name}")
     else:
-        click.echo(text, nl=False)
+        stderr_console.print("[yellow]No files were saved.[/yellow]")
 
 
 if __name__ == "__main__":
