@@ -1,0 +1,16 @@
+[project]
+name = "yte"
+version = "0.1.0"
+description = "YouTube video info CLI utility"
+requires-python = ">=3.11"
+dependencies = [
+    "yt-dlp",
+    "click",
+]
+
+[project.scripts]
+yte = "yte.main:cli"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
