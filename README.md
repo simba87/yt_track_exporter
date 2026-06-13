@@ -51,7 +51,11 @@ yte info --help
 
 - If the video has YouTube **chapters**, the video is split into per-chapter
   files using yt-dlp's start/end range support.
-- If there are **no chapters**, the full video is downloaded as a single file.
+- If there are **no native chapters** but time codes are available (e.g. from
+  subtitles), the video is split into N+1 segments:
+  `[tc1:tc2], [tc2:tc3], ..., [tcN:end]`, named `CLIP_TITLE-Timecode_NN`.
+- If neither chapters nor time codes exist, the full video is downloaded as a
+  single file.
 - File names use the form `CLIP_TITLE-Section` (or `CLIP_TITLE-Chapter_NN` for
   unnamed chapters). The video title is used as-is when there are no chapters.
 

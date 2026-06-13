@@ -45,13 +45,41 @@ def format_duration(seconds: Optional[float]) -> str:
 
 
 def _get_chapter_segments(
-    info: dict, max_codes: int = MAX_TIMECODES
+    info: dict,
+    max_codes: int = MAX_TIMECODES,
+    time_codes: Optional[list[tuple[str, str, str]]] = None,
 ) -> Optional[list[dict]]:
-    """Return raw chapter dicts (with start_time/end_time/title) capped to max_codes."""
+    """Return raw chapter dicts (with start_time/end_time/title) capped to max_codes.
+
+    When the video has no native chapters, fall back to building segments from
+    subtitle-derived time codes so that download still splits the clip into
+    ranges like [tc1:tc2], [tc2:tc3], ..., [tcN:end].
+    """
     chapters = info.get("chapters")
-    if not chapters:
+    if chapters:
+        return chapters[:max_codes]
+
+    if not time_codes:
         return None
-    return chapters[:max_codes]
+
+    duration = info.get("duration")
+    starts: list[int] = []
+    for ts_str, _name, _url in time_codes[:max_codes]:
+        h, m, s = (int(x) for x in ts_str.split(":"))
+        starts.append(h * 3600 + m * 60 + s)
+
+    if not starts:
+        return None
+
+    synthesized: list[dict] = []
+    for i, start in enumerate(starts, start=1):
+        seg: dict = {"start_time": start, "title": f"Timecode {i}"}
+        if i < len(starts):
+            seg["end_time"] = starts[i]
+        elif duration:
+            seg["end_time"] = int(duration)
+        synthesized.append(seg)
+    return synthesized
 
 
 def extract_time_codes(info: dict, base_url: str) -> Optional[list[tuple[str, str, str]]]:
@@ -580,7 +608,7 @@ def timecodes(
 
     webpage_url = info_dict.get("webpage_url", url)
     rows = extract_time_codes(info_dict, webpage_url) or []
-    chapters = _get_chapter_segments(info_dict)
+    chapters = _get_chapter_segments(info_dict, time_codes=rows)
 
     if not rows:
         click.echo("No time codes available.", err=True)
