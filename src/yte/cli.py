@@ -195,6 +195,18 @@ def _ensure_download_dir(path: Optional[str]) -> Path:
         "Only takes effect together with --download."
     ),
 )
+@click.option(
+    "--parallel",
+    "-j",
+    "parallel",
+    default=None,
+    type=click.IntRange(min=1),
+    help=(
+        "Maximum number of segments to download concurrently when the "
+        "video is split into chapters. Defaults to a safe value based on "
+        "CPU count. 1 forces sequential downloads."
+    ),
+)
 @handle_errors
 def timecodes(
     url: str,
@@ -208,6 +220,7 @@ def timecodes(
     video_format: str,
     video_quality: str,
     download_list: Optional[str],
+    parallel: Optional[int],
 ) -> None:
     """Extract only the time codes for a YouTube video."""
     info_dict = fetch_info(url)
@@ -276,6 +289,7 @@ def timecodes(
         download_type=download_type,
         fmt=out_fmt,
         quality=quality,
+        parallel=parallel,
     )
 
     if saved:

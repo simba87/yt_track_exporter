@@ -53,6 +53,7 @@ yte info --help
 | `--video-format mp4\|mkv\|webm`     | Video container (default: `mp4`).                                           |
 | `--video-quality H`                 | Max video height in pixels (default: `720`).                                |
 | `--download-list SPEC`              | Select which segments to download. SPEC is a list of 1-based indices as printed above, e.g. `1,2,5-7,10` (commas separate items, `-` denotes a closed range). Use with `--download`. |
+| `-j`, `--parallel N`                | Maximum number of segments to download concurrently when the video is split into chapters. Defaults to a safe value based on CPU count. `1` forces sequential downloads. |
 | `-h`, `--help`                      | Show help.                                                                  |
 
 #### Download behavior
@@ -116,9 +117,19 @@ yte timecodes https://www.youtube.com/watch?v=dQw4w9WgXcQ \
   --download --download-list 1,2,5-7,10 --download-dir ./clips
 ```
 
+Download the chapters in parallel with up to 4 concurrent segments:
+
+```bash
+yte timecodes https://www.youtube.com/watch?v=dQw4w9WgXcQ \
+  --download --parallel 4 --download-dir ./clips
+```
+
 The time codes are printed first, then a live progress bar (powered by
 [Rich](https://rich.readthedocs.io/)) shows the download status for each
-segment.
+segment. When the video is split into chapters, segments are downloaded
+concurrently (subject to the `--parallel` cap) and the re-encode step
+runs in the same worker, so the per-segment `.part` byte counter and
+transfer speed reflect what is actually being processed.
 
 ## Features
 

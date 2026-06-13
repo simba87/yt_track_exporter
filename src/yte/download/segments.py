@@ -16,8 +16,10 @@ attempt starts from a clean slate.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -44,6 +46,21 @@ from yte.formatting import _sanitize_filename
 
 MAX_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = 1.0
+DEFAULT_MAX_WORKERS = 3
+
+
+def _resolve_max_workers(parallel: Optional[int]) -> int:
+    """Clamp a user-supplied ``--parallel`` value to a safe range.
+
+    ``None`` or values < 1 fall back to :data:`DEFAULT_MAX_WORKERS`. The
+    upper bound matches the historical YouTube rate-limit comfort zone
+    for a single client IP; a high CPU count also caps it because each
+    parallel ffmpeg pipe claims a core.
+    """
+    if parallel is None or parallel < 1:
+        cpu = os.cpu_count() or 2
+        return max(1, min(DEFAULT_MAX_WORKERS, cpu))
+    return parallel
 
 
 def _cleanup_part_files(part_glob: Path) -> None:
@@ -119,8 +136,16 @@ def _download_segments(
     download_type: str,
     fmt: str,
     quality: str,
+    parallel: Optional[int] = None,
 ) -> list[Path]:
-    """Download the video, optionally split by chapter ranges. Returns saved files."""
+    """Download the video, optionally split by chapter ranges. Returns saved files.
+
+    When ``chapters`` is provided and contains more than one segment, the
+    segments are dispatched to a :class:`ThreadPoolExecutor` so independent
+    range downloads and ffmpeg re-encodes run concurrently. ``parallel``
+    sets the worker cap; ``None`` picks a safe default based on CPU count.
+    """
+    max_workers = _resolve_max_workers(parallel) if chapters else 1
     safe_title = _sanitize_filename(title)
     ext = fmt
 
@@ -183,7 +208,9 @@ def _download_segments(
                 saved.append(final)
             return saved
 
-        # Split by chapters
+        # Build per-segment descriptors up front so workers can be
+        # dispatched without sharing mutable loop state.
+        segment_jobs: list[dict] = []
         for idx, ch in enumerate(chapters, start=1):
             start = int(ch.get("start_time") or 0)
             end = ch.get("end_time")
@@ -196,17 +223,6 @@ def _download_segments(
             filename_stem = f"{safe_title}-{seg_name}"
             outtmpl = str(download_dir / f"{filename_stem}.%(ext)s")
 
-            desc = f"[{idx}/{len(chapters)}] {seg_name}"
-            # Indeterminate bar: the final mp3 size depends on ffmpeg's
-            # re-encode, which we can't predict from the source format's
-            # size accurately enough to be useful. The .part poller
-            # updates `completed` so the byte counter grows in real time.
-            task = progress.add_task(desc, total=None)
-
-            # Build a yt-dlp download_ranges callback for this single chapter.
-            # YouTube's &t=start,end URL form is only honored by the embedded
-            # player — yt-dlp needs an explicit download_ranges callback to
-            # request the right byte range from the server.
             section = {"start_time": start}
             if end_int is not None and end_int > start:
                 section["end_time"] = end_int
@@ -216,7 +232,7 @@ def _download_segments(
                     return [section]
                 return download_ranges
 
-            def make_opts(section=section):
+            def make_opts(outtmpl=outtmpl, section=section):
                 return _build_ydl_options(
                     outtmpl=outtmpl,
                     download_type=download_type,
@@ -226,31 +242,74 @@ def _download_segments(
                     download_ranges=make_ranges(section),
                 )
 
-            part_glob = _part_path_for(outtmpl, download_dir)
+            segment_jobs.append(
+                {
+                    "idx": idx,
+                    "seg_name": seg_name,
+                    "filename_stem": filename_stem,
+                    "outtmpl": outtmpl,
+                    "part_glob": _part_path_for(outtmpl, download_dir),
+                    "opts_factory": make_opts,
+                }
+            )
+
+        # Add all Rich tasks before workers start so the bars show up
+        # immediately and stay in a stable order.
+        for job in segment_jobs:
+            desc = f"[{job['idx']}/{len(segment_jobs)}] {job['seg_name']}"
+            # Indeterminate bar: the final mp3 size depends on ffmpeg's
+            # re-encode, which we can't predict from the source format's
+            # size accurately enough to be useful. The .part poller
+            # updates `completed` so the byte counter grows in real time.
+            job["task_id"] = progress.add_task(desc, total=None)
+
+        def run_job(job: dict) -> Optional[Path]:
             try:
                 _download_with_retries(
                     url=url,
-                    opts_factory=make_opts,
-                    part_glob=part_glob,
+                    opts_factory=job["opts_factory"],
+                    part_glob=job["part_glob"],
                     progress=progress,
-                    task_id=task,
-                    label=f"Segment {idx}",
+                    task_id=job["task_id"],
+                    label=f"Segment {job['idx']}",
                 )
             except Exception as exc:
-                _on_failure(f"Segment {idx} failed: {exc}")
-                progress.remove_task(task)
-                continue
+                _on_failure(f"Segment {job['idx']} failed: {exc}")
+                try:
+                    progress.remove_task(job["task_id"])
+                except Exception:
+                    pass
+                return None
 
             final = _resolve_saved_file(
-                str(download_dir / filename_stem), download_type
+                str(download_dir / job["filename_stem"]), download_type
             )
             if final:
                 try:
-                    progress.update(task, completed=final.stat().st_size)
+                    progress.update(job["task_id"], completed=final.stat().st_size)
                 except Exception:
                     pass
-                saved.append(final)
-            progress.remove_task(task)
+            try:
+                progress.remove_task(job["task_id"])
+            except Exception:
+                pass
+            return final
+
+        # With a single segment the executor would just add overhead; run
+        # the job inline to keep the original sequential code path
+        # behaviorally identical (single thread, same ordering).
+        if len(segment_jobs) == 1:
+            result = run_job(segment_jobs[0])
+            if result is not None:
+                saved.append(result)
+        else:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = [pool.submit(run_job, job) for job in segment_jobs]
+                for fut in as_completed(futures):
+                    result = fut.result()
+                    if result is not None:
+                        saved.append(result)
+
         if failures:
             raise DownloadError(
                 f"{failures} segment(s) failed",
