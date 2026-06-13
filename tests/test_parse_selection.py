@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from yte.main import parse_selection
+from yte.selection import parse_selection
 
 
 class TestParseSelection:

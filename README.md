@@ -11,6 +11,13 @@ and download the video into per-chapter clips. Rendered with
 pip install -e .
 ```
 
+Or with [uv](https://docs.astral.sh/uv/):
+
+```bash
+uv sync
+uv run yte --help
+```
+
 `yte timecodes --download` requires `ffmpeg` to be installed and available on
 your `PATH` (used by yt-dlp for audio extraction and video merging).
 
@@ -123,4 +130,92 @@ segment.
 - Handles CJK characters in titles via Rich's width-aware rendering.
 - Optional `--download` mode: split the video by chapters into separate files
   (or download the full clip when no chapters exist), with live progress bars.
+
+## Development
+
+This project uses [uv](https://docs.astral.sh/uv/) for dependency management
+and [Hatchling](https://hatch.pypa.io/) as the build backend.
+
+### Getting the source
+
+```bash
+git clone <repo-url>
+cd yt_track_exporter
+```
+
+### Syncing dependencies
+
+`uv sync` reads `pyproject.toml` and installs the project in editable mode
+into `.venv/`, along with the declared runtime dependencies
+(`yt-dlp`, `click`, `rich`).
+
+```bash
+uv sync
+```
+
+### Running the CLI
+
+```bash
+uv run yte --help
+uv run yte info <youtube_url>
+uv run yte timecodes <youtube_url> --download --download-dir ./out
+```
+
+### Running tests
+
+```bash
+uv run pytest
+```
+
+### Project layout
+
+```
+src/yte/
+├── __init__.py
+├── cli.py            # Click group + info / timecodes commands + handle_errors
+├── console.py        # console, stderr_console, format_duration, MAX_TIMECODES, DEFAULT_*
+├── errors.py         # YtDlpError, NoTimeCodesError, DownloadError
+├── info.py           # fetch_info, extract_time_codes, _get_chapter_segments
+├── selection.py      # parse_selection
+├── formatting.py     # _sanitize_filename, _humanize_bytes, _format_timecodes
+├── render.py         # render_info, render_timecodes_table
+└── download/
+    ├── __init__.py
+    ├── options.py    # _build_ydl_options, _resolve_saved_file, _part_path_for
+    ├── progress.py   # _progress_hook_for, _part_size_poller
+    └── segments.py   # _download_segments
+```
+
+Module responsibilities:
+
+- **`cli.py`** — entry point declared in `pyproject.toml` (`yte = "yte.cli:cli"`).
+  Defines the `info` and `timecodes` commands and the `handle_errors`
+  decorator that maps typed submodule exceptions to formatted CLI output
+  and a non-zero exit code.
+- **`console.py`** — Rich console singletons, format/length constants used as
+  Click option defaults, and `format_duration`.
+- **`info.py`** — yt-dlp interaction: `fetch_info` raises `YtDlpError`; time
+  codes are extracted from native chapters or, as a fallback, parsed from
+  VTT subtitles.
+- **`selection.py`** — `parse_selection(spec, total)` turns a
+  comma/range `SPEC` into a sorted, de-duplicated list of 1-based indices.
+- **`formatting.py`** — pure helpers for filenames, byte sizes, and
+  time-code text output (`plain` / `csv` / `md`).
+- **`render.py`** — Rich renderers for the `info` command.
+- **`errors.py`** — `YtDlpError`, `NoTimeCodesError`, and `DownloadError`
+  (carrying `failures` count and `partial_saved` file list). Submodules
+  raise these; `cli.py` translates them to user-facing output.
+- **`download/options.py`** — builds yt-dlp option dicts and resolves
+  the path of the file yt-dlp/ffmpeg actually wrote.
+- **`download/progress.py`** — Rich progress hooks and a background
+  `.part`-size poller used to drive live progress for the
+  ffmpeg-pipe / `download_ranges` path.
+- **`download/segments.py`** — `_download_segments` is the single
+  yt-dlp / threading / urllib consumer; it splits a video into chapter
+  files (or downloads the full clip) and raises `DownloadError` on
+  partial / total failure.
+
+Tests live in `tests/` and currently cover `parse_selection` only.
+`pyproject.toml` declares the entry point, dependencies, and Python
+version requirement (`>=3.11`); no other config files are required.
 

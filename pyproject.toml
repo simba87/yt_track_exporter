@@ -10,7 +10,7 @@ dependencies = [
 ]
 
 [project.scripts]
-yte = "yte.main:cli"
+yte = "yte.cli:cli"
 
 [build-system]
 requires = ["hatchling"]
