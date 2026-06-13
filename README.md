@@ -45,6 +45,7 @@ yte info --help
 | `--audio-quality K`                 | Audio bitrate in kbps (default: `192`).                                     |
 | `--video-format mp4\|mkv\|webm`     | Video container (default: `mp4`).                                           |
 | `--video-quality H`                 | Max video height in pixels (default: `720`).                                |
+| `--download-list SPEC`              | Select which segments to download. SPEC is a list of 1-based indices as printed above, e.g. `1,2,5-7,10` (commas separate items, `-` denotes a closed range). Use with `--download`. |
 | `-h`, `--help`                      | Show help.                                                                  |
 
 #### Download behavior
@@ -99,6 +100,13 @@ Download only the audio track as MP3 (192 kbps):
 yte timecodes https://www.youtube.com/watch?v=dQw4w9WgXcQ \
   --download --download-type audio --audio-format mp3 --audio-quality 192 \
   --download-dir ./audio
+```
+
+Download only a selection of segments (1, 2, 5, 6, 7, and 10):
+
+```bash
+yte timecodes https://www.youtube.com/watch?v=dQw4w9WgXcQ \
+  --download --download-list 1,2,5-7,10 --download-dir ./clips
 ```
 
 The time codes are printed first, then a live progress bar (powered by

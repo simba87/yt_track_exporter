@@ -270,6 +270,58 @@ def _sanitize_filename(name: str, max_len: int = 80) -> str:
     return name
 
 
+def parse_selection(spec: str, total: int) -> list[int]:
+    """Parse a selection spec like "1,2,5-7,10" into a sorted, de-duplicated
+    list of 1-based indices.
+
+    - Items may be a single number (``5``) or a closed range (``5-7``).
+    - Whitespace is ignored.
+    - Out-of-range indices (both above ``total`` and below 1) raise ``ValueError``
+      so the caller can surface a clear CLI error before any download starts.
+
+    Examples:
+        >>> parse_selection("1,2,5-7,10", 10)
+        [1, 2, 5, 6, 7, 10]
+        >>> parse_selection("3-3", 5)
+        [3]
+    """
+    if total <= 0:
+        raise ValueError("No time codes available to select from.")
+    if spec is None or not spec.strip():
+        raise ValueError("Selection is empty.")
+
+    out: list[int] = []
+    seen: set[int] = set()
+    token_pattern = re.compile(r"^\s*(\d+)(?:\s*-\s*(\d+))?\s*$")
+    for raw_token in spec.split(","):
+        token = raw_token.strip()
+        if not token:
+            raise ValueError(f"Empty token in selection: {spec!r}")
+        m = token_pattern.match(token)
+        if not m:
+            raise ValueError(
+                f"Invalid selection token {token!r} in {spec!r}; "
+                "expected a number or a range like '5-7'."
+            )
+        start_s, end_s = m.group(1), m.group(2)
+        start = int(start_s)
+        end = int(end_s) if end_s is not None else start
+        if end < start:
+            start, end = end, start
+        for n in range(start, end + 1):
+            if n < 1 or n > total:
+                raise ValueError(
+                    f"Selection index {n} is out of range (1..{total})."
+                )
+            if n not in seen:
+                seen.add(n)
+                out.append(n)
+    if not out:
+        raise ValueError("Selection resolved to no items.")
+    out.sort()
+    return out
+
+
 def _format_timecodes(
     rows: list[tuple[str, str, str]], fmt: str
 ) -> str:
@@ -588,6 +640,18 @@ def _resolve_saved_file(stem_or_path: str, download_type: str) -> Optional[Path]
     show_default=True,
     help="Max video height in pixels (e.g. 360, 480, 720, 1080).",
 )
+@click.option(
+    "--download-list",
+    "download_list",
+    default=None,
+    metavar="SPEC",
+    help=(
+        "Select which time-code segments to download. SPEC is a list of "
+        "1-based indices as printed by `yte timecodes`, e.g. '1,2,5-7,10' "
+        "(commas separate items, '-' denotes a closed range). "
+        "Only takes effect together with --download."
+    ),
+)
 def timecodes(
     url: str,
     output: Optional[str],
@@ -599,6 +663,7 @@ def timecodes(
     audio_quality: str,
     video_format: str,
     video_quality: str,
+    download_list: Optional[str],
 ) -> None:
     """Extract only the time codes for a YouTube video."""
     try:
@@ -610,6 +675,17 @@ def timecodes(
     webpage_url = info_dict.get("webpage_url", url)
     rows = extract_time_codes(info_dict, webpage_url) or []
     chapters = _get_chapter_segments(info_dict, time_codes=rows)
+
+    selected_indices: Optional[list[int]] = None
+    if download_list is not None:
+        if not rows:
+            raise click.UsageError(
+                "--download-list was provided but the video has no time codes."
+            )
+        try:
+            selected_indices = parse_selection(download_list, len(rows))
+        except ValueError as exc:
+            raise click.UsageError(f"Invalid --download-list: {exc}")
 
     if not rows:
         click.echo("No time codes available.", err=True)
@@ -627,6 +703,12 @@ def timecodes(
     if not do_download:
         return
 
+    if download_list is not None and selected_indices is not None:
+        if chapters:
+            chapters = [chapters[i - 1] for i in selected_indices]
+        else:
+            chapters = None
+
     target_dir = _ensure_download_dir(download_dir)
     title = info_dict.get("title") or "untitled"
     if download_type == "audio":
@@ -635,6 +717,16 @@ def timecodes(
     else:
         out_fmt = video_format.lower()
         quality = video_quality
+
+    # If a list was requested but the video has no chapters/time codes at all
+    # (so `chapters` is None and `selected_indices` is also None), there's
+    # nothing selective to do — fall through to the single-clip download below.
+    if download_list is not None and chapters is None and rows:
+        # No chapter segments to pick from; refuse rather than silently
+        # downloading the whole clip.
+        raise click.UsageError(
+            "--download-list was provided but the video has no time codes to select from."
+        )
 
     try:
         saved = _download_segments(
