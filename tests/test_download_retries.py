@@ -293,3 +293,62 @@ def test_download_segments_single_chapter_skips_executor(tmp_path: Path) -> None
     assert len(saved) == 1
     # Executors are only created when len(jobs) > 1, so this path proves
     # the single-segment optimization is exercised.
+
+
+def test_concurrent_fragments_propagated_to_ydl_options(tmp_path: Path) -> None:
+    """The CLI value must reach yt-dlp as concurrent_fragment_downloads."""
+    from yte.download.options import _build_ydl_options
+
+    base = dict(
+        outtmpl=str(tmp_path / "x.%(ext)s"),
+        download_type="video",
+        fmt="mp4",
+        quality="720",
+        quiet=True,
+    )
+    assert "concurrent_fragment_downloads" not in _build_ydl_options(**base)
+    assert (
+        _build_ydl_options(**base, concurrent_fragments=8)[
+            "concurrent_fragment_downloads"
+        ]
+        == 8
+    )
+    # Sub-1 values are dropped to avoid yt-dlp raising on 0/negative.
+    opts = _build_ydl_options(**base, concurrent_fragments=0)
+    assert "concurrent_fragment_downloads" not in opts
+
+
+def test_download_segments_forwards_concurrent_fragments(tmp_path: Path) -> None:
+    """The flag must reach the per-segment opts factory."""
+    chapters = [{"start_time": 0, "end_time": 10, "title": "Only"}]
+    (tmp_path / "video-Only.mp4").write_bytes(b"x")
+
+    ydl_instance = MagicMock()
+    ydl_instance.__enter__ = MagicMock(return_value=ydl_instance)
+    ydl_instance.__exit__ = MagicMock(return_value=False)
+
+    seen: dict = {}
+
+    def fake_build(*, outtmpl, **kwargs):
+        seen.update(kwargs)
+        return {"outtmpl": outtmpl}
+
+    with patch(
+        "yte.download.segments.yt_dlp.YoutubeDL", return_value=ydl_instance
+    ), patch("yte.download.segments._resolve_saved_file") as resolve_mock, patch(
+        "yte.download.segments._build_ydl_options", side_effect=fake_build
+    ):
+        resolve_mock.return_value = tmp_path / "video-Only.mp4"
+        _download_segments(
+            url="https://example.test/v",
+            title="video",
+            chapters=chapters,
+            download_dir=tmp_path,
+            download_type="video",
+            fmt="mp4",
+            quality="720",
+            parallel=1,
+            concurrent_fragments=4,
+        )
+
+    assert seen.get("concurrent_fragments") == 4

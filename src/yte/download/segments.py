@@ -137,6 +137,7 @@ def _download_segments(
     fmt: str,
     quality: str,
     parallel: Optional[int] = None,
+    concurrent_fragments: Optional[int] = None,
 ) -> list[Path]:
     """Download the video, optionally split by chapter ranges. Returns saved files.
 
@@ -144,6 +145,11 @@ def _download_segments(
     segments are dispatched to a :class:`ThreadPoolExecutor` so independent
     range downloads and ffmpeg re-encodes run concurrently. ``parallel``
     sets the worker cap; ``None`` picks a safe default based on CPU count.
+
+    ``concurrent_fragments`` is forwarded to yt-dlp as
+    ``concurrent_fragment_downloads`` and only affects HLS/DASH manifests
+    inside a single segment, multiplying transport-stream chunk parallelism
+    within each worker.
     """
     max_workers = _resolve_max_workers(parallel) if chapters else 1
     safe_title = _sanitize_filename(title)
@@ -185,6 +191,7 @@ def _download_segments(
                         fmt=fmt,
                         quality=quality,
                         quiet=True,
+                        concurrent_fragments=concurrent_fragments,
                     ),
                     part_glob=part_glob,
                     progress=progress,
@@ -240,6 +247,7 @@ def _download_segments(
                     quality=quality,
                     quiet=True,
                     download_ranges=make_ranges(section),
+                    concurrent_fragments=concurrent_fragments,
                 )
 
             segment_jobs.append(

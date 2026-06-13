@@ -14,6 +14,7 @@ def _build_ydl_options(
     quality: str,
     quiet: bool = True,
     download_ranges: Optional[object] = None,
+    concurrent_fragments: Optional[int] = None,
 ) -> dict:
     opts: dict = {
         "outtmpl": outtmpl,
@@ -22,6 +23,8 @@ def _build_ydl_options(
         "no_warnings": quiet,
         "noplaylist": True,
     }
+    if concurrent_fragments is not None and concurrent_fragments >= 1:
+        opts["concurrent_fragment_downloads"] = concurrent_fragments
     if download_type == "audio":
         opts.update(
             {

@@ -53,7 +53,8 @@ yte info --help
 | `--video-format mp4\|mkv\|webm`     | Video container (default: `mp4`).                                           |
 | `--video-quality H`                 | Max video height in pixels (default: `720`).                                |
 | `--download-list SPEC`              | Select which segments to download. SPEC is a list of 1-based indices as printed above, e.g. `1,2,5-7,10` (commas separate items, `-` denotes a closed range). Use with `--download`. |
-| `-j`, `--parallel N`                | Maximum number of segments to download concurrently when the video is split into chapters. Defaults to a safe value based on CPU count. `1` forces sequential downloads. |
+| `-j`, `--parallel N`                | Maximum number of segments to download concurrently when the video is split into chapters. Defaults to a safe value based on CPU count (`min(3, cpu_count)`, capped at 3). `1` forces sequential downloads. |
+| `--concurrent-fragments N`          | Number of HLS/DASH transport-stream fragments to download in parallel within a single segment (forwarded to yt-dlp's `concurrent_fragment_downloads`). Multiplies the per-segment chunk parallelism on top of `--parallel`. Off by default; only effective for manifest-based sources. |
 | `-h`, `--help`                      | Show help.                                                                  |
 
 #### Download behavior
@@ -124,12 +125,22 @@ yte timecodes https://www.youtube.com/watch?v=dQw4w9WgXcQ \
   --download --parallel 4 --download-dir ./clips
 ```
 
+Combine segment-level and HLS/DASH fragment-level parallelism (4
+segments × 8 fragments = up to 32 concurrent connections):
+
+```bash
+yte timecodes https://www.youtube.com/watch?v=dQw4w9WgXcQ \
+  --download --parallel 4 --concurrent-fragments 8 --download-dir ./clips
+```
+
 The time codes are printed first, then a live progress bar (powered by
 [Rich](https://rich.readthedocs.io/)) shows the download status for each
 segment. When the video is split into chapters, segments are downloaded
 concurrently (subject to the `--parallel` cap) and the re-encode step
 runs in the same worker, so the per-segment `.part` byte counter and
-transfer speed reflect what is actually being processed.
+transfer speed reflect what is actually being processed. `--concurrent-fragments`
+further multiplies the per-segment transport-stream chunk parallelism
+for HLS/DASH sources and is off by default.
 
 ## Features
 

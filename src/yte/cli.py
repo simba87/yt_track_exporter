@@ -207,6 +207,19 @@ def _ensure_download_dir(path: Optional[str]) -> Path:
         "CPU count. 1 forces sequential downloads."
     ),
 )
+@click.option(
+    "--concurrent-fragments",
+    "concurrent_fragments",
+    default=None,
+    type=click.IntRange(min=1),
+    help=(
+        "Number of HLS/DASH transport-stream fragments to download in "
+        "parallel within a single segment (forwarded to yt-dlp's "
+        "concurrent_fragment_downloads). Multiplies the per-segment "
+        "chunk parallelism on top of --parallel. Only effective for "
+        "manifest-based sources."
+    ),
+)
 @handle_errors
 def timecodes(
     url: str,
@@ -221,6 +234,7 @@ def timecodes(
     video_quality: str,
     download_list: Optional[str],
     parallel: Optional[int],
+    concurrent_fragments: Optional[int],
 ) -> None:
     """Extract only the time codes for a YouTube video."""
     info_dict = fetch_info(url)
@@ -290,6 +304,7 @@ def timecodes(
         fmt=out_fmt,
         quality=quality,
         parallel=parallel,
+        concurrent_fragments=concurrent_fragments,
     )
 
     if saved:
