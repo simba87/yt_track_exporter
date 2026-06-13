@@ -273,15 +273,16 @@ def _sanitize_filename(name: str, max_len: int = 80) -> str:
 def _format_timecodes(
     rows: list[tuple[str, str, str]], fmt: str
 ) -> str:
+    indexed = [(i, ts, name, tc_url) for i, (ts, name, tc_url) in enumerate(rows, start=1)]
     if fmt == "plain":
-        return "\n".join(f"{ts}  {name}  {tc_url}" for ts, name, tc_url in rows)
+        return "\n".join(f"{i:>3}  {ts}  {name}  {tc_url}" for i, ts, name, tc_url in indexed)
     if fmt == "csv":
-        lines = ["time,name,url"] + [
-            f"{ts},{name},{tc_url}" for ts, name, tc_url in rows
+        lines = ["#,time,name,url"] + [
+            f"{i},{ts},{name},{tc_url}" for i, ts, name, tc_url in indexed
         ]
         return "\n".join(lines)
     lines = ["| # | Time | Section | URL |", "|---|------|---------|-----|"]
-    for i, (ts, name, tc_url) in enumerate(rows, start=1):
+    for i, ts, name, tc_url in indexed:
         lines.append(f"| {i} | {ts} | {name} | {tc_url} |")
     return "\n".join(lines)
 
