@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import threading
 import urllib.request
 from pathlib import Path
 from typing import Optional
@@ -24,8 +25,8 @@ from rich.table import Table
 from rich.text import Text
 from rich import box
 
-console = Console()
-stderr_console = Console(stderr=True)
+console = Console(force_terminal=True, force_interactive=True)
+stderr_console = Console(stderr=True, force_terminal=True, force_interactive=True)
 
 MAX_TIMECODES = 20
 
@@ -413,9 +414,74 @@ def _progress_hook_for(progress: Progress, task_id):
             done = d.get("downloaded_bytes") or 0
             if total:
                 progress.update(task_id, total=total, completed=done)
+            else:
+                # No total known yet (DASH/HLS, or download_ranges where the
+                # byte range length isn't reported up front). Still advance
+                # the counter so the bar moves; Rich keeps it indeterminate.
+                progress.update(task_id, completed=done)
         elif status == "finished":
-            progress.update(task_id, completed=task.total or 1)
+            total = task.total
+            if total:
+                progress.update(task_id, completed=total)
+            else:
+                # Final byte count without a known total — close out at 1 so
+                # the bar reaches 100% (Rich treats None-total + completed=1
+                # as indeterminate but finished, which is the best we can do
+                # without a total).
+                progress.update(task_id, completed=task.completed or 1)
     return hook
+
+
+def _part_path_for(outtmpl: str, download_dir: Path) -> Path:
+    """Return a glob pattern matching the .part file yt-dlp will write.
+
+    yt-dlp first substitutes template fields like ``%(ext)s`` before
+    constructing the .part path, so the literal ``outtmpl + ".part"``
+    would never exist. We strip the ``%(ext)s`` placeholder and emit a
+    glob pattern of the form ``<stem>.*.part`` so the poller can find
+    the file regardless of which extension yt-dlp resolves.
+    """
+    stem = Path(outtmpl).name.replace("%(ext)s", "*")
+    return Path(download_dir) / (stem + ".part")
+
+
+def _part_size_poller(
+    *,
+    progress: Progress,
+    task_id: object,
+    part_glob: Path,
+    stop: "threading.Event",
+    interval: float = 0.25,
+) -> "threading.Thread":
+    """Background thread that updates Rich task `completed` from .part size.
+
+    yt-dlp's progress_hooks don't fire during the ffmpeg-pipe path used
+    for download_ranges (HLS/DASH/time-range slicing) — they only emit a
+    single `finished` event at the end. To show live progress we poll the
+    .part file that ffmpeg writes to in real time.
+    """
+
+    def run() -> None:
+        last_size = 0
+        while not stop.is_set():
+            matches = list(part_glob.parent.glob(part_glob.name))
+            size = 0
+            for p in matches:
+                try:
+                    size += p.stat().st_size
+                except OSError:
+                    pass
+            if size != last_size:
+                last_size = size
+                try:
+                    progress.update(task_id, completed=size)
+                except Exception:
+                    return
+            stop.wait(interval)
+
+    t = threading.Thread(target=run, name=f"yte-progress-poll-{task_id}", daemon=True)
+    t.start()
+    return t
 
 
 def _download_segments(
@@ -454,6 +520,9 @@ def _download_segments(
         if not chapters:
             # Single file = full clip
             outtmpl = str(download_dir / f"{safe_title}.{ext}")
+            # Indeterminate bar: the final mp3 size depends on ffmpeg's
+            # re-encode, which we don't know up front. The .part poller
+            # updates `completed` so the byte counter grows in real time.
             task = progress.add_task("Downloading full clip", total=None)
             opts = _build_ydl_options(
                 outtmpl=outtmpl,
@@ -463,6 +532,13 @@ def _download_segments(
                 quiet=True,
             )
             opts["progress_hooks"] = [_progress_hook_for(progress, task)]
+            stop = threading.Event()
+            poller = _part_size_poller(
+                progress=progress,
+                task_id=task,
+                part_glob=_part_path_for(outtmpl, download_dir),
+                stop=stop,
+            )
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     ydl.download([url])
@@ -478,9 +554,16 @@ def _download_segments(
                 else:
                     stderr_console.print("[yellow]No files were saved.[/yellow]")
                 raise click.exceptions.Exit(code=1)
+            finally:
+                stop.set()
+                poller.join(timeout=1.0)
 
             final = _resolve_saved_file(outtmpl, download_type)
             if final:
+                try:
+                    progress.update(task, completed=final.stat().st_size)
+                except Exception:
+                    pass
                 saved.append(final)
             return saved
 
@@ -498,6 +581,10 @@ def _download_segments(
             outtmpl = str(download_dir / f"{filename_stem}.%(ext)s")
 
             desc = f"[{idx}/{len(chapters)}] {seg_name}"
+            # Indeterminate bar: the final mp3 size depends on ffmpeg's
+            # re-encode, which we can't predict from the source format's
+            # size accurately enough to be useful. The .part poller
+            # updates `completed` so the byte counter grows in real time.
             task = progress.add_task(desc, total=None)
 
             # Build a yt-dlp download_ranges callback for this single chapter.
@@ -523,6 +610,13 @@ def _download_segments(
             )
 
             opts["progress_hooks"] = [_progress_hook_for(progress, task)]
+            stop = threading.Event()
+            poller = _part_size_poller(
+                progress=progress,
+                task_id=task,
+                part_glob=_part_path_for(outtmpl, download_dir),
+                stop=stop,
+            )
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     ydl.download([url])
@@ -530,16 +624,33 @@ def _download_segments(
                 _on_failure(f"Segment {idx} failed: {exc}")
                 progress.remove_task(task)
                 continue
+            finally:
+                stop.set()
+                poller.join(timeout=1.0)
 
             final = _resolve_saved_file(
                 str(download_dir / filename_stem), download_type
             )
             if final:
+                try:
+                    progress.update(task, completed=final.stat().st_size)
+                except Exception:
+                    pass
                 saved.append(final)
             progress.remove_task(task)
         if failures:
             raise click.exceptions.Exit(code=1)
         return saved
+
+
+def _humanize_bytes(n: int) -> str:
+    """Render a byte count as a short, human-readable string (binary units)."""
+    size = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024.0:
+            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
+        size /= 1024.0
+    return f"{size:.1f} PiB"
 
 
 def _resolve_saved_file(stem_or_path: str, download_type: str) -> Optional[Path]:
@@ -750,7 +861,14 @@ def timecodes(
             f"[bold]{target_dir}[/bold]"
         )
         for f in saved:
-            console.print(f"  • {f.name}")
+            try:
+                size_bytes = f.stat().st_size
+            except OSError:
+                size_bytes = None
+            size_str = (
+                _humanize_bytes(size_bytes) if size_bytes is not None else "unknown"
+            )
+            console.print(f"  • {f.name}  [dim](on disk: {size_str})[/dim]")
     else:
         stderr_console.print("[yellow]No files were saved.[/yellow]")
 
