@@ -76,7 +76,7 @@ def cli() -> None:
 
 
 @cli.command()
-@click.argument("url")
+@click.argument("urls", nargs=-1, required=True)
 @click.option(
     "--max",
     "max_codes",
@@ -92,20 +92,29 @@ def cli() -> None:
     help="Show or hide the video URL in the output.",
 )
 @handle_errors
-def info(url: str, max_codes: int, show_url: bool) -> None:
-    """Show title, duration, and time codes for a YouTube video."""
-    info_dict = fetch_info(url)
+def info(urls: tuple[str, ...], max_codes: int, show_url: bool) -> None:
+    """Show title, duration, and time codes for a YouTube video.
 
-    time_codes = extract_time_codes(info_dict, info_dict.get("webpage_url", url))
-    if time_codes and max_codes < len(time_codes):
-        time_codes = time_codes[:max_codes]
+    Accepts one or more URLs. Multiple URLs may be passed as separate
+    arguments or as a single comma-separated value:
 
-    render_info(
-        info_dict,
-        time_codes,
-        show_url=show_url,
-        source="chapters" if info_dict.get("chapters") else "subtitles",
-    )
+        yte info URL1 URL2
+        yte info "URL1,URL2"
+    """
+    url_list = _split_urls(urls)
+    for i, total, url in _iter_urls(urls):
+        info_dict = fetch_info(url)
+
+        time_codes = extract_time_codes(info_dict, info_dict.get("webpage_url", url))
+        if time_codes and max_codes < len(time_codes):
+            time_codes = time_codes[:max_codes]
+
+        render_info(
+            info_dict,
+            time_codes,
+            show_url=show_url,
+            source="chapters" if info_dict.get("chapters") else "subtitles",
+        )
 
 
 def _ensure_download_dir(path: Optional[str]) -> Path:
@@ -116,8 +125,55 @@ def _ensure_download_dir(path: Optional[str]) -> Path:
     return target
 
 
+def _split_urls(urls: tuple[str, ...]) -> list[str]:
+    """Flatten CLI URL arguments, splitting any comma-separated values.
+
+    Each argument may itself contain several URLs joined by commas
+    (e.g. ``"https://a, https://b"``). Whitespace around the commas is
+    tolerated. Empty entries are dropped.
+    """
+    out: list[str] = []
+    for raw in urls:
+        for piece in raw.split(","):
+            item = piece.strip()
+            if item:
+                out.append(item)
+    return out
+
+
+def _iter_urls(urls: tuple[str, ...]):
+    """Yield ``(index, total, url)`` for each URL, printing a per-URL rule.
+
+    Centralizes the multi-URL iteration header so ``info`` and ``timecodes``
+    cannot drift apart in label format or behavior. With a single URL the
+    header is suppressed to keep the default output identical to the
+    pre-multi-URL behavior.
+    """
+    url_list = _split_urls(urls)
+    total = len(url_list)
+    for i, url in enumerate(url_list, start=1):
+        if total > 1:
+            console.rule(f"[bold cyan]({i}/{total}) {url}[/bold cyan]")
+        yield i, total, url
+
+
+def _numbered_output_path(path: str, index: int, total: int) -> str:
+    """Return a per-URL output path when multiple URLs are being processed.
+
+    With a single URL the original ``path`` is returned unchanged. With
+    multiple URLs an ``_N`` suffix is inserted before the file's extension
+    (e.g. ``times.csv`` -> ``times_1.csv``, ``times_2.csv``).
+    """
+    if total <= 1:
+        return path
+    p = Path(path)
+    suffix = "".join(p.suffixes)
+    stem = p.name[: -len(suffix)] if suffix else p.name
+    return str(p.with_name(f"{stem}_{index}{suffix}"))
+
+
 @cli.command()
-@click.argument("url")
+@click.argument("urls", nargs=-1, required=True)
 @click.option(
     "-o",
     "--output",
@@ -222,7 +278,7 @@ def _ensure_download_dir(path: Optional[str]) -> Path:
 )
 @handle_errors
 def timecodes(
-    url: str,
+    urls: tuple[str, ...],
     output: Optional[str],
     fmt: str,
     do_download: bool,
@@ -236,7 +292,53 @@ def timecodes(
     parallel: Optional[int],
     concurrent_fragments: Optional[int],
 ) -> None:
-    """Extract only the time codes for a YouTube video."""
+    """Extract only the time codes for a YouTube video.
+
+    Accepts one or more URLs. Multiple URLs may be passed as separate
+    arguments or as a single comma-separated value:
+
+        yte timecodes URL1 URL2
+        yte timecodes "URL1,URL2"
+    """
+    url_list = _split_urls(urls)
+    for i, total, url in _iter_urls(urls):
+        _process_single_timecodes(
+            url=url,
+            url_index=i,
+            url_total=total,
+            output=output,
+            fmt=fmt,
+            do_download=do_download,
+            download_dir=download_dir,
+            download_type=download_type,
+            audio_format=audio_format,
+            audio_quality=audio_quality,
+            video_format=video_format,
+            video_quality=video_quality,
+            download_list=download_list,
+            parallel=parallel,
+            concurrent_fragments=concurrent_fragments,
+        )
+
+
+def _process_single_timecodes(
+    *,
+    url: str,
+    url_index: int,
+    url_total: int,
+    output: Optional[str],
+    fmt: str,
+    do_download: bool,
+    download_dir: Optional[str],
+    download_type: str,
+    audio_format: str,
+    audio_quality: str,
+    video_format: str,
+    video_quality: str,
+    download_list: Optional[str],
+    parallel: Optional[int],
+    concurrent_fragments: Optional[int],
+) -> None:
     info_dict = fetch_info(url)
 
     webpage_url = info_dict.get("webpage_url", url)
@@ -250,7 +352,33 @@ def timecodes(
                 "--download-list was provided but the video has no time codes."
             )
         try:
-            selected_indices = parse_selection(download_list, len(rows))
+            if url_total > 1:
+                # In multi-URL mode, the SPEC is interpreted as a global
+                # list of segment indices. Indices that fall outside this
+                # video's range are skipped with a warning so one short
+                # video does not abort the rest of the batch.
+                requested = parse_selection(download_list, 10_000)
+                valid = [i for i in requested if 1 <= i <= len(rows)]
+                missing = [i for i in requested if i < 1 or i > len(rows)]
+                if missing:
+                    label = (
+                        "Segment"
+                        if len(missing) == 1
+                        else "Segments"
+                    )
+                    stderr_console.print(
+                        f"[yellow]{label} {','.join(str(i) for i in missing)} "
+                        f"skipped for {url}: video has only {len(rows)} "
+                        f"time code(s).[/yellow]"
+                    )
+                selected_indices = valid
+                if not selected_indices:
+                    raise click.UsageError(
+                        f"--download-list {download_list!r} matches no segments "
+                        f"in {url} (video has {len(rows)} time code(s))."
+                    )
+            else:
+                selected_indices = parse_selection(download_list, len(rows))
         except ValueError as exc:
             raise click.UsageError(f"Invalid --download-list: {exc}")
 
@@ -259,10 +387,11 @@ def timecodes(
     else:
         text = _format_timecodes(rows, fmt) + "\n"
         if output:
-            with open(output, "w", encoding="utf-8") as f:
+            target = _numbered_output_path(output, url_index, url_total)
+            with open(target, "w", encoding="utf-8") as f:
                 f.write(text)
             console.print(
-                f"[green]Saved[/green] {len(rows)} time codes to [bold]{output}[/bold]"
+                f"[green]Saved[/green] {len(rows)} time codes to [bold]{target}[/bold]"
             )
         else:
             click.echo(text, nl=False)
@@ -327,3 +456,4 @@ def timecodes(
 
 if __name__ == "__main__":
     cli()
+

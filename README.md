@@ -24,9 +24,12 @@ your `PATH` (used by yt-dlp for audio extraction and video merging).
 ## Usage
 
 ```bash
-yte info <youtube_url>               # title, duration, and time codes (table)
-yte timecodes <youtube_url>          # only the time codes
-yte timecodes <youtube_url> --download --download-type audio --download-dir ./out
+yte info <youtube_url>                # title, duration, and time codes (table)
+yte info <url1> <url2>                # same, for two videos in sequence
+yte info "<url1>,<url2>"              # same, comma-separated
+yte timecodes <youtube_url>           # only the time codes
+yte timecodes <url1>,<url2> \
+  --download --download-type audio --download-dir ./out
 yte --help
 yte info --help
 ```
@@ -56,6 +59,30 @@ yte info --help
 | `-j`, `--parallel N`                | Maximum number of segments to download concurrently when the video is split into chapters. Defaults to a safe value based on CPU count (`min(3, cpu_count)`, capped at 3). `1` forces sequential downloads. |
 | `--concurrent-fragments N`          | Number of HLS/DASH transport-stream fragments to download in parallel within a single segment (forwarded to yt-dlp's `concurrent_fragment_downloads`). Multiplies the per-segment chunk parallelism on top of `--parallel`. Off by default; only effective for manifest-based sources. |
 | `-h`, `--help`                      | Show help.                                                                  |
+
+### Multiple URLs
+
+Both `info` and `timecodes` accept one or more URLs, either as separate
+arguments or as a single comma-separated value. Whitespace around the
+commas is tolerated. With more than one URL, each result is preceded by
+a numbered header (e.g. `(1/3) https://…`) so output from different
+videos stays clearly separated:
+
+```bash
+yte info "https://youtu.be/aaa,https://youtu.be/bbb"
+yte timecodes URL1 URL2 URL3 --download --download-dir ./out
+```
+
+- `--output PATH` with multiple URLs writes one file per URL. An `_N`
+  suffix is inserted before the file's extension (e.g. `times.csv` →
+  `times_1.csv`, `times_2.csv`). With a single URL the original
+  `PATH` is used unchanged.
+- `--download-list SPEC` with multiple URLs is interpreted as a global
+  list of segment indices applied to each video in turn. Indices that
+  fall outside a particular video's range are skipped with a yellow
+  warning (e.g. `Segment 5 skipped for <url>: video has only 4 time
+  code(s).`) and the rest of the batch continues. With a single URL,
+  out-of-range indices still raise an error as before.
 
 #### Download behavior
 
@@ -131,6 +158,14 @@ segments × 8 fragments = up to 32 concurrent connections):
 ```bash
 yte timecodes https://www.youtube.com/watch?v=dQw4w9WgXcQ \
   --download --parallel 4 --concurrent-fragments 8 --download-dir ./clips
+```
+
+Process several videos in one invocation and download only the audio
+of each as MP3 into `./out`:
+
+```bash
+yte timecodes "https://youtu.be/aaa,https://youtu.be/bbb" \
+  --download --download-type audio --download-dir ./out
 ```
 
 The time codes are printed first, then a live progress bar (powered by
