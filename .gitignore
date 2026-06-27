@@ -28,3 +28,6 @@ Thumbs.db
 
 # Project specific
 test_output.txt
+
+# Editor / agent tooling
+.kilo/
